@@ -129,11 +129,14 @@ final class MingEngine {
     let flowSteps = 10
     let maxSteps = 512
 
-    /// What only a clone prompt needs, built on first use: the VAE encoder and an aggregator pass
-    /// wide enough for every reference latent at once.
+    /// What only encoding a reference clip needs, built on first use. Its weights take 0.8 GB, and
+    /// speaking in a voice that is already encoded does without them.
+    private var encoderCache: VAEEncoder?
+
+    /// What only a clone prompt needs, built on first use: an aggregator pass wide enough for every
+    /// reference latent at once.
     private var cloneSupportCache: CloneSupport?
     private struct CloneSupport {
-        let encoder: VAEEncoder
         let aggregator: DiTForward
         let aggX: MTLBuffer
         let aggOut: MTLBuffer
@@ -259,15 +262,21 @@ final class MingEngine {
     func encodeLatents(samples: [Float]) throws -> (mean: [Float], std: [Float]) {
         lock.lock()
         defer { lock.unlock() }
-        return try cloneSupport().encoder.encode(samples: samples)
+        return try encoder().encode(samples: samples)
+    }
+
+    private func encoder() throws -> VAEEncoder {
+        if let encoderCache { return encoderCache }
+        let weights = try WeightArena.load(st, ctx: ctx, label: "vae.encoder") { try VAEEncoderWeights($0, st: st) }
+        let encoder = try VAEEncoder(ctx: ctx, kernels: kernels, weights: weights)
+        encoderCache = encoder
+        return encoder
     }
 
     private func cloneSupport() throws -> CloneSupport {
         if let cloneSupportCache { return cloneSupportCache }
-        let encoderWeights = try WeightArena.load(st, ctx: ctx, label: "vae.encoder") { try VAEEncoderWeights($0, st: st) }
         let rows = 2 * Self.llmCapacity
         let support = CloneSupport(
-            encoder: try VAEEncoder(ctx: ctx, kernels: kernels, weights: encoderWeights),
             aggregator: try DiTForward(ctx: ctx, weights: aggWeights.dit, work: DiTWorkspace(ctx: ctx, maxRows: rows, label: "prompt.agg")),
             aggX: try ctx.makeBuffer(bytes: (rows + 8) * DiTWeights.hidden * 4, label: "prompt.agg.x"),
             aggOut: try ctx.makeBuffer(bytes: (rows + 8) * llm.stack.config.hidden * 4, label: "prompt.agg.out"),
